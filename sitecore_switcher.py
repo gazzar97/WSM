@@ -53,6 +53,8 @@ STATE_STYLE = {
     EMPTY: ("No components", SLATE),
 }
 
+MIN_LOADER_SECONDS = 0.6     # a status refresh takes ~0.2s; keep the loader visible a bit longer
+
 SCALE = 1.0
 FONTS: dict[str, tkfont.Font] = {}
 
@@ -614,6 +616,8 @@ class App:
         self.q: queue.Queue = queue.Queue()
         self.busy = False
         self.refreshing = False
+        self.manual_refreshing = False
+        self.manual_started = 0.0
         self.cards: dict[str, SiteCard] = {}
         self.comp_pills = {}
         self.action_buttons = []
@@ -636,7 +640,7 @@ class App:
         dark_titlebar(root)
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         root.bind_all("<MouseWheel>", self._wheel)
-        root.bind("<F5>", lambda e: self.refresh())
+        root.bind("<F5>", lambda e: self.manual_refresh())
         root.bind("<Control-n>", lambda e: self.add_profile())
         root.bind("<Control-f>", lambda e: self.search.entry.focus_set())
         if HAS_TRAY:
@@ -690,7 +694,8 @@ class App:
                    outline=blend(mode_color, BG, .4))
         mode.create_text(w / 2, px(13), text="🛡 " + label, fill=mode_color, font=FONTS["pill"])
         mode.pack(side="left", padx=(0, px(12)))
-        Button(right, "⟳  Refresh", self.refresh, "ghost", bg=BG).pack(side="left", padx=px(3))
+        self.refresh_btn = Button(right, "⟳  Refresh", self.manual_refresh, "ghost", bg=BG)
+        self.refresh_btn.pack(side="left", padx=px(3))
         Button(right, "✦  Discover", self.discover, "secondary", bg=BG).pack(side="left", padx=px(3))
         Button(right, "+  Add site", self.add_profile, "primary", bg=BG).pack(side="left", padx=(px(3), 0))
 
@@ -1103,9 +1108,12 @@ class App:
         self.busy = busy
         if busy:
             self.spinner.start()
+            self.busy_label.configure(text=title)
+        elif self.manual_refreshing:
+            self.busy_label.configure(text="Refreshing status…")
         else:
             self.spinner.stop()
-        self.busy_label.configure(text=title if busy else "")
+            self.busy_label.configure(text="")
         for b in self.action_buttons:
             if b.winfo_exists():
                 b.set_enabled(not busy)
@@ -1123,9 +1131,38 @@ class App:
             pass
         self.root.after(80, self._poll)
 
+    def manual_refresh(self):
+        """Refresh button / F5: show the loader until the status snapshot has been applied."""
+        if self.manual_refreshing:
+            return
+        self.manual_refreshing = True
+        self.manual_started = time.time()
+        self.refresh_btn.set_enabled(False)
+        if not self.busy:
+            self.spinner.start()
+            self.busy_label.configure(text="Refreshing status…")
+        self.refresh()
+
+    def _end_manual_refresh(self, ok, took=None):
+        elapsed = time.time() - self.manual_started
+        took = elapsed if took is None else took
+        if elapsed < MIN_LOADER_SECONDS:       # keep the loader visible long enough to notice
+            self.root.after(int((MIN_LOADER_SECONDS - elapsed) * 1000) + 10,
+                            lambda: self._end_manual_refresh(ok, took))
+            return
+        self.manual_refreshing = False
+        self.refresh_btn.set_enabled(True)
+        if not self.busy:
+            self.spinner.stop()
+            self.busy_label.configure(text="")
+        if ok:
+            self.log(f"Status refreshed in {took:.1f}s", "info")
+        else:
+            self.log("Status refresh failed", "err")
+
     def refresh(self):
         if self.refreshing:
-            return
+            return                          # a running refresh will also end a manual one
         self.refreshing = True
 
         def work():
@@ -1142,6 +1179,8 @@ class App:
                     if first:
                         self.render_detail()     # component subtitles need IIS data
                     self.apply_snapshot()
+                if self.manual_refreshing:
+                    self._end_manual_refresh(snap is not None)
             self.post(apply)
         threading.Thread(target=work, daemon=True).start()
 
